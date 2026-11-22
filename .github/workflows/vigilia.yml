@@ -63,8 +63,10 @@ jobs:
           # cuenta como 999 minutos: la ausencia de dato NUNCA es «al día». Antes,
           # una segunda respuesta vacía dejaba EDAD="" y `[ "" -gt 30 ]` fallaba
           # en silencio: la vigilia terminaba en verde con las tasas vencidas.
-          entero() { case "$1" in ''|*[!0-9]*) echo 999 ;; *) echo "$1" ;; esac; }
+          # Más de 9 cifras desborda la comparación de Bash (y saltaba la alarma): cuenta como viejo.
+          entero() { case "$1" in ''|*[!0-9]*|??????????*) echo 999999 ;; *) echo "$1" ;; esac; }
           echo "$R" | jq .
+          ULTIMA="$R"
           EDAD=$(entero "$(echo "$R" | jq -r '.tasasEdadMin // 999' 2>/dev/null)")
           CRON=$(echo "$R" | jq -r '.cron // "?"')
           INGESTA=$(echo "$R" | jq -r '.ingesta // "?"')
@@ -76,6 +78,9 @@ jobs:
             # la primera lectura y daban rojo aunque ya se hubieran recuperado).
             sleep 60
             R2=$(curl -s --connect-timeout 15 --max-time 30 -A "$UA" -H 'Accept: application/json' "$SITIO/push/salud.php" || true)
+            # El BCV se evalúa con la ÚLTIMA respuesta válida: si en este minuto
+            # se recuperó todo, no se avisa con la lectura de antes.
+            if echo "$R2" | jq -e '.tasasEdadMin' > /dev/null 2>&1; then ULTIMA="$R2"; fi
             EDAD=$(entero "$(echo "$R2" | jq -r '.tasasEdadMin // 999' 2>/dev/null)")
             DIVISAS=$(entero "$(echo "$R2" | jq -r '.divisasEdadMin // 999' 2>/dev/null)")
             echo "Segunda lectura: tasas de hace $EDAD min · divisas de hace $DIVISAS min"
@@ -87,6 +92,38 @@ jobs:
           if [ "$DIVISAS" -gt 360 ]; then
             echo "::error::Las divisas del mundo llevan $DIVISAS minutos sin actualizarse."
             exit 1
+          fi
+          # Lectura DIRECTA del sitio del BCV (única fuente del euro oficial y de
+          # la Fecha Valor). Del 19 al 21-nov falló tres días con todo en verde:
+          # la vigente registrada cuenta como al día. Más de 12 h = aviso. Un
+          # servidor sin el campo (versión anterior) se omite; un campo vacío o
+          # nulo cuenta como 999999 (la falta de dato nunca es «al día»). La
+          # primera marca la siembra la ingesta con la hora real de la última
+          # publicación, así que un despliegue nuevo no da falsa alarma.
+          if echo "$ULTIMA" | jq -e 'has("bcvDirectoEdadMin")' >/dev/null 2>&1; then
+            BCV=$(echo "$ULTIMA" | jq -r '.bcvDirectoEdadMin // "x"')
+            [[ "$BCV" =~ ^[0-9]{1,9}$ ]] || BCV=999999
+            echo "Última lectura directa del BCV: hace $BCV min"
+            if [ "$BCV" -gt 720 ]; then
+              echo "::error::El sitio del BCV lleva $BCV minutos sin leerse directamente: el euro BCV y la próxima Fecha Valor están congelados. Mirar 'aviso BCV' en ingesta.log."
+              exit 1
+            fi
+            # Un BCV que responde pero se queda con la misma Fecha Valor: más de
+            # 7 días ya no es fin de semana ni feriado largo. Negativo = la
+            # próxima ya publicada (el viernes, la del lunes): está bien.
+            FV=$(echo "$ULTIMA" | jq -r '.bcvFechaValorDias // "x"')
+            [[ "$FV" =~ ^-?[0-9]{1,6}$ ]] || FV=999
+            echo "Fecha Valor del BCV de hace $FV días"
+            if [ "$FV" -gt 7 ]; then
+              echo "::error::La Fecha Valor del BCV tiene $FV días: el BCV no publica una nueva o no se está leyendo."
+              exit 1
+            fi
+            # Más de 10 días ADELANTE es imposible (la app los rechaza): una
+            # marca corrupta no puede dejar la vigilia en verde.
+            if [ "$FV" -lt -10 ]; then
+              echo "::error::La Fecha Valor del BCV está $(( -FV )) días en el futuro: la marca del BCV no es creíble."
+              exit 1
+            fi
           fi
 
   latido:
