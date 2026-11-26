@@ -29,7 +29,8 @@ jobs:
   vigilar:
     if: github.event.schedule != '17 12 1 * *'
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    # 12 de lecturas y reintentos + hasta 6 de relecturas del BCV «desconocido».
+    timeout-minutes: 20
     steps:
       - name: Despertar al vigilante y comprobar que las tasas están al día
         shell: bash
@@ -122,6 +123,30 @@ jobs:
             # marca corrupta no puede dejar la vigilia en verde.
             if [ "$FV" -lt -10 ]; then
               echo "::error::La Fecha Valor del BCV está $(( -FV )) días en el futuro: la marca del BCV no es creíble."
+              exit 1
+            fi
+          fi
+          # ¿La tasa del BCV de HOY está confirmada? El 22-nov la lectura directa
+          # tenía 0 min y la Fecha Valor -2 días (todo en verde), pero se había
+          # perdido la publicación del 20 y la app mostraba la del 19. Cualquier
+          # valor distinto de null («sin-lectura», «hueco», «desconocido» o
+          # basura) es fallo. Un servidor sin el campo (versión anterior) se omite.
+          if echo "$ULTIMA" | jq -e 'has("bcvIncierto")' >/dev/null 2>&1; then
+            # «desconocido» = la marca de la vuelta en curso todavía no está
+            # (00:01, recién desplegado o una vuelta lenta): hasta 3 relecturas
+            # de 2 min antes de dar el fallo.
+            for intento in 1 2 3; do
+              echo "$ULTIMA" | jq -e '.bcvIncierto == "desconocido"' >/dev/null 2>&1 || break
+              echo "Estado del BCV de hoy aún desconocido; se relee en 2 min ($intento/3)"
+              sleep 120
+              R3=$(curl -s --connect-timeout 15 --max-time 30 -A "$UA" -H 'Accept: application/json' "$SITIO/push/salud.php" || true)
+              if echo "$R3" | jq -e 'has("bcvIncierto")' >/dev/null 2>&1; then ULTIMA="$R3"; fi
+            done
+            INCIERTO=$(echo "$ULTIMA" | jq -r 'if .bcvIncierto == null then "confirmada (null)" else ("\"" + (.bcvIncierto | tostring) + "\"") end')
+            echo "Tasa del BCV de hoy: $INCIERTO"
+            # La decisión la toma jq comparando con null (el texto es solo para el log).
+            if ! echo "$ULTIMA" | jq -e '.bcvIncierto == null' >/dev/null 2>&1; then
+              echo "::error::La tasa del BCV de hoy NO está confirmada ($INCIERTO): la app la muestra rotulada «sin confirmar». Mirar 'aviso BCV' y 'archivo oficial' en ingesta.log."
               exit 1
             fi
           fi
