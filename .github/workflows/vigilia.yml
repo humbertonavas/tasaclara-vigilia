@@ -2,10 +2,14 @@
 #
 # Las tasas se actualizan con un cron del hosting cada cinco minutos, y el
 # propio sitio trae un vigilante (/push/salud.php) que repara el cron y relanza
-# la actualización cuando ve datos viejos. Pero ese vigilante lo despierta una
-# visita. Esta vigilia lo despierta cada diez minutos desde fuera del hosting,
-# haya visitas o no, y avisa por correo (una ejecución fallida de GitHub) si las
-# tasas llevan más de 30 minutos sin actualizarse.
+# la actualización cuando ve datos viejos. Esta vigilia lo despierta cada diez
+# minutos desde fuera del hosting, haya visitas o no, y avisa por correo si hay
+# una caída real o datos vencidos.
+#
+# Para evitar falsas alarmas cuando Imunify360 bloquea la IP de un runner
+# puntual de GitHub Actions, si un runner no recibe JSON válido se confirma en
+# hasta dos runners independientes adicionales. Un fallo real de datos o un
+# error inesperado del script falla de inmediato (fallar cerrado).
 name: Vigilia de Tasa Pana
 
 on:
@@ -19,7 +23,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: vigilia
@@ -29,134 +33,111 @@ jobs:
   vigilar:
     if: github.event.schedule != '17 12 1 * *'
     runs-on: ubuntu-latest
-    # 12 de lecturas y reintentos + hasta 6 de relecturas del BCV «desconocido».
-    timeout-minutes: 20
+    timeout-minutes: 15
+    outputs:
+      resultado: ${{ steps.sonda.outputs.resultado }}
     steps:
-      - name: Despertar al vigilante y comprobar que las tasas están al día
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: sonda
+        name: Comprobar salud de Tasa Pana (runner 1)
         shell: bash
+        env:
+          ESPERAS_STR: '15 30 0'
         run: |
           set -uo pipefail
-          SITIO='https://tasapana.com'
-          UA='Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Mobile Safari/537.36'
-          # El firewall del hosting (Imunify360) a veces frena unos minutos la IP
-          # del runner de GitHub: eso no es una caída. Antes de dar la alarma se
-          # reintenta con esperas crecientes (≈ 8 min en total); una caída real
-          # se sigue avisando, solo que unos minutos más tarde.
-          R=''
-          ESPERAS=(20 40 60 90 120 0)
-          for intento in 1 2 3 4 5 6; do
-            R=$(curl -s --connect-timeout 15 --max-time 30 -A "$UA" -H 'Accept: application/json' "$SITIO/push/salud.php" || true)
-            if echo "$R" | jq -e '.tasasEdadMin' > /dev/null 2>&1; then break; fi
-            R=''
-            ESPERA=${ESPERAS[$((intento - 1))]}
-            if [ "$ESPERA" -gt 0 ]; then
-              echo "intento $intento sin respuesta válida; se reintenta en $ESPERA s"
-              sleep "$ESPERA"
-            else
-              echo "intento $intento sin respuesta válida"
-            fi
-          done
-          if [ -z "$R" ]; then
-            echo "::error::El vigilante del sitio no respondió en seis intentos (≈ 8 minutos)."
+          TMP_OUT="$(mktemp)"
+          trap 'rm -f "$TMP_OUT"' EXIT
+          rc=0
+          bash ./vigilar.sh --permitir-relevo --salida "$TMP_OUT" || rc=$?
+          if [ "$rc" -eq 0 ] && grep -qx 'resultado=ok' "$TMP_OUT"; then
+            echo 'resultado=ok' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$rc" -eq 2 ] && grep -qx 'resultado=sin-respuesta' "$TMP_OUT"; then
+            echo 'resultado=sin-respuesta' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::Fallo en runner 1 (rc=$rc)."
+          exit 1
+
+  confirmar-2:
+    needs: vigilar
+    if: github.event.schedule != '17 12 1 * *' && needs.vigilar.outputs.resultado != 'ok'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      resultado: ${{ steps.sonda.outputs.resultado }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: sonda
+        name: Confirmar desde segundo runner (IP independiente)
+        shell: bash
+        env:
+          PREV_RESULTADO: ${{ needs.vigilar.outputs.resultado }}
+          ESPERAS_STR: '20 40 0'
+        run: |
+          set -uo pipefail
+          if [ "$PREV_RESULTADO" != "sin-respuesta" ]; then
+            echo "::error::Estado inesperado del runner 1 (output ausente o inválido)."
             exit 1
           fi
-          # Cualquier cosa que no sea un entero (respuesta vacía, «null», texto)
-          # cuenta como 999 minutos: la ausencia de dato NUNCA es «al día». Antes,
-          # una segunda respuesta vacía dejaba EDAD="" y `[ "" -gt 30 ]` fallaba
-          # en silencio: la vigilia terminaba en verde con las tasas vencidas.
-          # Más de 9 cifras desborda la comparación de Bash (y saltaba la alarma): cuenta como viejo.
-          entero() { case "$1" in ''|*[!0-9]*|??????????*) echo 999999 ;; *) echo "$1" ;; esac; }
-          echo "$R" | jq .
-          ULTIMA="$R"
-          EDAD=$(entero "$(echo "$R" | jq -r '.tasasEdadMin // 999' 2>/dev/null)")
-          CRON=$(echo "$R" | jq -r '.cron // "?"')
-          INGESTA=$(echo "$R" | jq -r '.ingesta // "?"')
-          DIVISAS=$(entero "$(echo "$R" | jq -r '.divisasEdadMin // 999' 2>/dev/null)")
-          echo "Tasas de hace $EDAD min · divisas del mundo de hace $DIVISAS min · cron: $CRON · ingesta: $INGESTA"
-          if [ "$EDAD" -gt 30 ] || [ "$DIVISAS" -gt 360 ]; then
-            # Si el vigilante acaba de pedir la actualización, se le da un minuto,
-            # y se vuelven a leer LAS DOS edades (antes las divisas se quedaban con
-            # la primera lectura y daban rojo aunque ya se hubieran recuperado).
-            sleep 60
-            R2=$(curl -s --connect-timeout 15 --max-time 30 -A "$UA" -H 'Accept: application/json' "$SITIO/push/salud.php" || true)
-            # El BCV se evalúa con la ÚLTIMA respuesta válida: si en este minuto
-            # se recuperó todo, no se avisa con la lectura de antes.
-            if echo "$R2" | jq -e '.tasasEdadMin' > /dev/null 2>&1; then ULTIMA="$R2"; fi
-            EDAD=$(entero "$(echo "$R2" | jq -r '.tasasEdadMin // 999' 2>/dev/null)")
-            DIVISAS=$(entero "$(echo "$R2" | jq -r '.divisasEdadMin // 999' 2>/dev/null)")
-            echo "Segunda lectura: tasas de hace $EDAD min · divisas de hace $DIVISAS min"
-            if [ "$EDAD" -gt 30 ]; then
-              echo "::error::Las tasas de Tasa Pana llevan $EDAD minutos sin actualizarse (cron: $CRON, ingesta: $INGESTA)."
-              exit 1
-            fi
+          TMP_OUT="$(mktemp)"
+          trap 'rm -f "$TMP_OUT"' EXIT
+          rc=0
+          bash ./vigilar.sh --permitir-relevo --salida "$TMP_OUT" || rc=$?
+          if [ "$rc" -eq 0 ] && grep -qx 'resultado=ok' "$TMP_OUT"; then
+            echo 'resultado=ok' >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          if [ "$DIVISAS" -gt 360 ]; then
-            echo "::error::Las divisas del mundo llevan $DIVISAS minutos sin actualizarse."
+          if [ "$rc" -eq 2 ] && grep -qx 'resultado=sin-respuesta' "$TMP_OUT"; then
+            echo 'resultado=sin-respuesta' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::Fallo en runner 2 (rc=$rc)."
+          exit 1
+
+  confirmar-3:
+    needs: confirmar-2
+    if: github.event.schedule != '17 12 1 * *' && needs.confirmar-2.outputs.resultado != 'ok'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Confirmar desde tercer runner (final)
+        shell: bash
+        env:
+          PREV_RESULTADO: ${{ needs.confirmar-2.outputs.resultado }}
+          ESPERAS_STR: '20 40 0'
+        run: |
+          set -uo pipefail
+          if [ "$PREV_RESULTADO" != "sin-respuesta" ]; then
+            echo "::error::Estado inesperado del runner 2 (output ausente o inválido)."
             exit 1
           fi
-          # Lectura DIRECTA del sitio del BCV (única fuente del euro oficial y de
-          # la Fecha Valor). Del 19 al 21-nov falló tres días con todo en verde:
-          # la vigente registrada cuenta como al día. Más de 12 h = aviso. Un
-          # servidor sin el campo (versión anterior) se omite; un campo vacío o
-          # nulo cuenta como 999999 (la falta de dato nunca es «al día»). La
-          # primera marca la siembra la ingesta con la hora real de la última
-          # publicación, así que un despliegue nuevo no da falsa alarma.
-          if echo "$ULTIMA" | jq -e 'has("bcvDirectoEdadMin")' >/dev/null 2>&1; then
-            BCV=$(echo "$ULTIMA" | jq -r '.bcvDirectoEdadMin // "x"')
-            [[ "$BCV" =~ ^[0-9]{1,9}$ ]] || BCV=999999
-            echo "Última lectura directa del BCV: hace $BCV min"
-            if [ "$BCV" -gt 720 ]; then
-              echo "::error::El sitio del BCV lleva $BCV minutos sin leerse directamente: el euro BCV y la próxima Fecha Valor están congelados. Mirar 'aviso BCV' en ingesta.log."
-              exit 1
-            fi
-            # Un BCV que responde pero se queda con la misma Fecha Valor: más de
-            # 7 días ya no es fin de semana ni feriado largo. Negativo = la
-            # próxima ya publicada (el viernes, la del lunes): está bien.
-            FV=$(echo "$ULTIMA" | jq -r '.bcvFechaValorDias // "x"')
-            [[ "$FV" =~ ^-?[0-9]{1,6}$ ]] || FV=999
-            echo "Fecha Valor del BCV de hace $FV días"
-            if [ "$FV" -gt 7 ]; then
-              echo "::error::La Fecha Valor del BCV tiene $FV días: el BCV no publica una nueva o no se está leyendo."
-              exit 1
-            fi
-            # Más de 10 días ADELANTE es imposible (la app los rechaza): una
-            # marca corrupta no puede dejar la vigilia en verde.
-            if [ "$FV" -lt -10 ]; then
-              echo "::error::La Fecha Valor del BCV está $(( -FV )) días en el futuro: la marca del BCV no es creíble."
-              exit 1
-            fi
+          TMP_OUT="$(mktemp)"
+          trap 'rm -f "$TMP_OUT"' EXIT
+          rc=0
+          bash ./vigilar.sh --salida "$TMP_OUT" || rc=$?
+          if [ "$rc" -eq 0 ] && grep -qx 'resultado=ok' "$TMP_OUT"; then
+            exit 0
           fi
-          # ¿La tasa del BCV de HOY está confirmada? El 22-nov la lectura directa
-          # tenía 0 min y la Fecha Valor -2 días (todo en verde), pero se había
-          # perdido la publicación del 20 y la app mostraba la del 19. Cualquier
-          # valor distinto de null («sin-lectura», «hueco», «desconocido» o
-          # basura) es fallo. Un servidor sin el campo (versión anterior) se omite.
-          if echo "$ULTIMA" | jq -e 'has("bcvIncierto")' >/dev/null 2>&1; then
-            # «desconocido» = la marca de la vuelta en curso todavía no está
-            # (00:01, recién desplegado o una vuelta lenta): hasta 3 relecturas
-            # de 2 min antes de dar el fallo.
-            for intento in 1 2 3; do
-              echo "$ULTIMA" | jq -e '.bcvIncierto == "desconocido"' >/dev/null 2>&1 || break
-              echo "Estado del BCV de hoy aún desconocido; se relee en 2 min ($intento/3)"
-              sleep 120
-              R3=$(curl -s --connect-timeout 15 --max-time 30 -A "$UA" -H 'Accept: application/json' "$SITIO/push/salud.php" || true)
-              if echo "$R3" | jq -e 'has("bcvIncierto")' >/dev/null 2>&1; then ULTIMA="$R3"; fi
-            done
-            INCIERTO=$(echo "$ULTIMA" | jq -r 'if .bcvIncierto == null then "confirmada (null)" else ("\"" + (.bcvIncierto | tostring) + "\"") end')
-            echo "Tasa del BCV de hoy: $INCIERTO"
-            # La decisión la toma jq comparando con null (el texto es solo para el log).
-            if ! echo "$ULTIMA" | jq -e '.bcvIncierto == null' >/dev/null 2>&1; then
-              echo "::error::La tasa del BCV de hoy NO está confirmada ($INCIERTO): la app la muestra rotulada «sin confirmar». Mirar 'aviso BCV' y 'archivo oficial' en ingesta.log."
-              exit 1
-            fi
-          fi
+          echo "::error::Fallo definitivo en runner 3 (rc=$rc)."
+          exit 1
 
   latido:
     if: github.event.schedule == '17 12 1 * *'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Latido mensual
         run: |
           date -u +%Y-%m-%dT%H:%M:%SZ > latido.txt
