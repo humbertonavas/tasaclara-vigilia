@@ -84,6 +84,7 @@ PY
 
 CONSULTA_ESTADO=""
 TIENE_ULTIMA=0
+ULTIMA_HTTP=""
 
 consultar() {
   local etiqueta="$1"
@@ -106,6 +107,7 @@ consultar() {
     if [ "$clase" = "ok" ]; then
       cp "$TMP_BODY" "$TMP_ULTIMA"
       TIENE_ULTIMA=1
+      ULTIMA_HTTP="$http"
       CONSULTA_ESTADO="ok"
       return 0
     fi
@@ -145,7 +147,7 @@ PY
 
 # Validador único y estricto sobre una sola respuesta final.
 evaluar_respuesta() {
-  "$PYTHON_BIN" - "$TMP_ULTIMA" << 'PY'
+  "$PYTHON_BIN" - "$TMP_ULTIMA" "$ULTIMA_HTTP" << 'PY'
 import json, re, sys
 
 def sanear(val, fallback='?'):
@@ -159,6 +161,7 @@ def sanear(val, fallback='?'):
 def es_entero_rango(v, lo, hi):
     return type(v) is int and lo <= v <= hi
 
+http_final = sys.argv[2] if len(sys.argv) > 2 else ''
 try:
     def bad_const(_):
         raise ValueError('bad constant')
@@ -173,6 +176,10 @@ if not isinstance(obj, dict):
 
 cron = sanear(obj.get('cron') if isinstance(obj.get('cron'), str) else '?')
 ingesta = sanear(obj.get('ingesta') if isinstance(obj.get('ingesta'), str) else '?')
+
+if http_final != '200' or obj.get('ok') is not True:
+    print(f'::error::salud.php reportó fallo del vigilante (http={http_final or "?"}, ok={obj.get("ok")}, cron={cron}, ingesta={ingesta}).')
+    sys.exit(1)
 
 tasas = obj.get('tasasEdadMin')
 divisas = obj.get('divisasEdadMin')
