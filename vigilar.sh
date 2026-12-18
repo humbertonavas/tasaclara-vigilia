@@ -136,12 +136,12 @@ sys.exit(0 if (not t_ok or not d_ok) else 1)
 PY
 }
 
-# Devuelve 0 si bcvIncierto == "desconocido".
+# Devuelve 0 si bcvIncierto == "desconocido" o salud reporta revisión en curso.
 es_bcv_desconocido() {
   "$PYTHON_BIN" - "$TMP_ULTIMA" << 'PY'
 import json, sys
 obj = json.load(open(sys.argv[1], 'r', encoding='utf-8'))
-sys.exit(0 if obj.get('bcvIncierto') == 'desconocido' else 1)
+sys.exit(0 if (obj.get('bcvIncierto') == 'desconocido' or obj.get('cron') == 'revisión en curso') else 1)
 PY
 }
 
@@ -177,8 +177,8 @@ if not isinstance(obj, dict):
 cron = sanear(obj.get('cron') if isinstance(obj.get('cron'), str) else '?')
 ingesta = sanear(obj.get('ingesta') if isinstance(obj.get('ingesta'), str) else '?')
 
-if http_final != '200' or obj.get('ok') is not True:
-    print(f'::error::salud.php reportó fallo del vigilante (http={http_final or "?"}, ok={obj.get("ok")}, cron={cron}, ingesta={ingesta}).')
+if http_final != '200' or obj.get('ok') is not True or cron == 'revisión en curso':
+    print(f'::error::salud.php reportó fallo o estado no verificable del vigilante (http={http_final or "?"}, ok={obj.get("ok")}, cron={cron}, ingesta={ingesta}).')
     sys.exit(1)
 
 tasas = obj.get('tasasEdadMin')
